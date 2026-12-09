@@ -431,11 +431,15 @@ func (d plugin) getByName(name string) (*volumes.Volume, error) {
 		return true, nil
 	})
 
-	if len(volume.ID) == 0 {
+	if err != nil {
+		return nil, err
+	}
+
+	if volume == nil {
 		return nil, errors.New("Not Found")
 	}
 
-	return volume, err
+	return volume, nil
 }
 
 func (d plugin) detachVolume(ctx context.Context, vol *volumes.Volume) (*volumes.Volume, error) {
