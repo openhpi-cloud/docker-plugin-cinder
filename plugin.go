@@ -30,11 +30,20 @@ type plugin struct {
 	blockClient   *gophercloud.ServiceClient
 	computeClient *gophercloud.ServiceClient
 	config        *tConfig
-	mutex         *sync.Mutex
+	// mutex guards the locks and mounts maps.
+	mutex *sync.Mutex
+	// locks holds a lock per volume name, so operations on one volume run one
+	// after another while other volumes are not held up by them.
+	locks map[string]*sync.Mutex
 	// mounts holds, per volume name, the IDs of the Docker mount requests
 	// currently using the volume on this machine.
 	mounts map[string]map[string]struct{}
 }
+
+// unknownMounts stands for mount requests made before this plugin process
+// started. Docker's Unmount for them carries their real IDs, so this entry is
+// never released.
+const unknownMounts = "unknown (mounted before plugin start)"
 
 func newPlugin(provider *gophercloud.ProviderClient, endpointOpts gophercloud.EndpointOpts, config *tConfig) (*plugin, error) {
 	blockClient, err := openstack.NewBlockStorageV3(provider, endpointOpts)
@@ -73,6 +82,7 @@ func newPlugin(provider *gophercloud.ProviderClient, endpointOpts gophercloud.En
 		computeClient: computeClient,
 		config:        config,
 		mutex:         &sync.Mutex{},
+		locks:         map[string]*sync.Mutex{},
 		mounts:        map[string]map[string]struct{}{},
 	}, nil
 }
@@ -91,8 +101,7 @@ func (d plugin) Create(r *volume.CreateRequest) error {
 	ctx, cancel := context.WithTimeout(context.Background(), operationTimeout)
 	defer cancel()
 
-	d.mutex.Lock()
-	defer d.mutex.Unlock()
+	defer d.lockVolume(r.Name)()
 
 	// DEFAULT SIZE IN GB
 	var size = 10
@@ -223,11 +232,12 @@ func (d plugin) Mount(r *volume.MountRequest) (*volume.MountResponse, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), operationTimeout)
 	defer cancel()
 
-	d.mutex.Lock()
-	defer d.mutex.Unlock()
+	defer d.lockVolume(r.Name)()
 
-	// Docker has given up on a request that waited this long and has already
-	// sent a retry. Acting on it now could detach the disk the retry mounted.
+	// Docker has given up on a request that waited this long and failed the
+	// container start. It does not resend a Mount that timed out, but a restart
+	// policy or Swarm rescheduling the task may already have sent a new one.
+	// Acting on this request now could detach the disk that one mounted.
 	if ctx.Err() != nil {
 		logger.Warn("Mount request expired while waiting for other volume operations, skipping it")
 		return nil, fmt.Errorf("mount of %s expired while waiting for other volume operations", r.Name)
@@ -261,7 +271,7 @@ func (d plugin) Mount(r *volume.MountRequest) (*volume.MountResponse, error) {
 	if mounted {
 		if d.isCurrentDevice(vol, source) {
 			logger.WithField("mount", path).Debug("Volume already mounted, reusing mount")
-			d.addMount(r.Name, r.ID)
+			d.adoptMount(r.Name, r.ID)
 			return &volume.MountResponse{Mountpoint: path}, nil
 		}
 
@@ -359,6 +369,9 @@ func (d plugin) Mount(r *volume.MountRequest) (*volume.MountResponse, error) {
 		return nil, errors.New(string(out))
 	}
 
+	// If Docker has given up on this request meanwhile, it never sends the
+	// matching Unmount: the volume then stays mounted here until a Mount on
+	// another machine takes it over.
 	d.addMount(r.Name, r.ID)
 
 	resp := volume.MountResponse{
@@ -423,8 +436,7 @@ func (d plugin) Unmount(r *volume.UnmountRequest) error {
 	logger.Infof("Unmounting volume '%s' ...", r.Name)
 	logger.Debugf("Unmount: %+v", r)
 
-	d.mutex.Lock()
-	defer d.mutex.Unlock()
+	defer d.lockVolume(r.Name)()
 
 	// Started after taking the lock: the container is gone either way, so the
 	// detach must not be cut short by time spent waiting for other requests.
@@ -433,13 +445,26 @@ func (d plugin) Unmount(r *volume.UnmountRequest) error {
 
 	path := filepath.Join(d.config.MountDir, r.Name)
 
-	if ids, ok := d.mounts[r.Name]; ok {
-		delete(ids, r.ID)
-		if len(ids) > 0 {
-			logger.Debugf("Volume still used by %d other mount(s), keeping it mounted", len(ids))
+	known, inUse := d.releaseMount(r.Name, r.ID)
+	if inUse {
+		logger.Debug("Volume still used by other mounts, keeping it mounted")
+		return nil
+	}
+
+	// Without a record of the mount, this plugin process did not mount it: it
+	// was restarted, and containers from before may still use the volume.
+	// Their bind mounts live in other mount namespaces, so unmounting would not
+	// fail with EBUSY, and the detach would pull the disk from under them.
+	if !known {
+		_, mounted, err := mountSource(path)
+		if err != nil {
+			logger.WithError(err).Error("Error reading mount table")
+			return err
+		}
+		if mounted {
+			logger.Warn("Volume was mounted before the plugin started and may still be in use, keeping it mounted and attached")
 			return nil
 		}
-		delete(d.mounts, r.Name)
 	}
 
 	// Never detach a volume that is still mounted: the filesystem would be
@@ -462,7 +487,7 @@ func (d plugin) Unmount(r *volume.UnmountRequest) error {
 		return nil
 	}
 
-	// Wait for the detach while holding the lock. Otherwise a Mount right
+	// Wait for the detach while holding the volume's lock. Otherwise a Mount right
 	// after this one still sees the volume attached here, reuses the
 	// attachment, and loses the disk once the detach goes through.
 	if _, err := d.detachAndWait(ctx, vol, d.config.MachineID, logger); err != nil {
@@ -658,9 +683,61 @@ func (d plugin) isCurrentDevice(vol *volumes.Volume, source string) bool {
 	return devPath == sourcePath
 }
 
+// lockVolume locks the volume name and returns the function that unlocks it.
+func (d plugin) lockVolume(name string) func() {
+	d.mutex.Lock()
+	lock, ok := d.locks[name]
+	if !ok {
+		lock = &sync.Mutex{}
+		d.locks[name] = lock
+	}
+	d.mutex.Unlock()
+
+	lock.Lock()
+	return lock.Unlock
+}
+
+// addMount records mount request id as a user of the volume's mount.
 func (d plugin) addMount(name, id string) {
+	d.mutex.Lock()
+	defer d.mutex.Unlock()
+
 	if d.mounts[name] == nil {
 		d.mounts[name] = map[string]struct{}{}
 	}
 	d.mounts[name][id] = struct{}{}
+}
+
+// adoptMount records mount request id as a user of an existing mount. Without
+// a record of that mount, it was made before this plugin process started and
+// containers from then may still use it, so unknownMounts is recorded too.
+func (d plugin) adoptMount(name, id string) {
+	d.mutex.Lock()
+	defer d.mutex.Unlock()
+
+	if d.mounts[name] == nil {
+		d.mounts[name] = map[string]struct{}{unknownMounts: {}}
+	}
+	d.mounts[name][id] = struct{}{}
+}
+
+// releaseMount drops mount request id from the volume's users. known reports
+// whether this process has a record of the volume's mount at all, inUse
+// whether other users remain.
+func (d plugin) releaseMount(name, id string) (known, inUse bool) {
+	d.mutex.Lock()
+	defer d.mutex.Unlock()
+
+	ids, known := d.mounts[name]
+	if !known {
+		return false, false
+	}
+
+	delete(ids, id)
+	if len(ids) > 0 {
+		return true, true
+	}
+
+	delete(d.mounts, name)
+	return true, false
 }

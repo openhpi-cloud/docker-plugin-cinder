@@ -38,6 +38,15 @@ func testPlugin(t *testing.T, handler http.HandlerFunc) plugin {
 		computeClient: client,
 		config:        &tConfig{MachineID: testServer},
 		mutex:         &sync.Mutex{},
+		locks:         map[string]*sync.Mutex{},
+		mounts:        map[string]map[string]struct{}{},
+	}
+}
+
+func failOnRequest(t *testing.T) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+		w.WriteHeader(http.StatusInternalServerError)
 	}
 }
 
@@ -225,4 +234,66 @@ func TestUnmountLeavesOtherMachinesAttachment(t *testing.T) {
 	if n := deletes.Load(); n != 0 {
 		t.Errorf("detach was requested %d times, want 0", n)
 	}
+}
+
+// The volume stays mounted and attached while another container uses it.
+func TestUnmountKeepsVolumeUsedByOtherMount(t *testing.T) {
+	p := testPlugin(t, failOnRequest(t))
+	p.config.MountDir = t.TempDir()
+	p.addMount("plugin-test", "c1")
+	p.addMount("plugin-test", "c2")
+
+	if err := p.Unmount(&volume.UnmountRequest{Name: "plugin-test", ID: "c1"}); err != nil {
+		t.Fatalf("Unmount: %v", err)
+	}
+	if _, inUse := p.releaseMount("plugin-test", "other"); !inUse {
+		t.Error("mount of c2 was dropped")
+	}
+}
+
+// A mount found after a plugin restart may still be used by containers
+// started before it, so unmounting the container that reused it must keep it.
+func TestUnmountKeepsAdoptedMount(t *testing.T) {
+	p := testPlugin(t, failOnRequest(t))
+	p.config.MountDir = t.TempDir()
+	p.adoptMount("plugin-test", "c1")
+
+	if err := p.Unmount(&volume.UnmountRequest{Name: "plugin-test", ID: "c1"}); err != nil {
+		t.Fatalf("Unmount: %v", err)
+	}
+	if known, inUse := p.releaseMount("plugin-test", "c1"); !known || !inUse {
+		t.Errorf("known = %v, inUse = %v after Unmount, want both true", known, inUse)
+	}
+}
+
+// An operation on one volume must not hold up operations on other volumes.
+func TestLockVolumeIsPerVolume(t *testing.T) {
+	p := testPlugin(t, failOnRequest(t))
+
+	unlockA := p.lockVolume("a")
+
+	done := make(chan struct{})
+	go func() {
+		p.lockVolume("b")()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("lock of volume b waited for volume a")
+	}
+
+	locked := make(chan struct{})
+	go func() {
+		p.lockVolume("a")()
+		close(locked)
+	}()
+	select {
+	case <-locked:
+		t.Fatal("volume a locked twice")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	unlockA()
+	<-locked
 }
