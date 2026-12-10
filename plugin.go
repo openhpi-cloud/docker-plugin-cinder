@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -30,6 +31,9 @@ type plugin struct {
 	computeClient *gophercloud.ServiceClient
 	config        *tConfig
 	mutex         *sync.Mutex
+	// mounts holds, per volume name, the IDs of the Docker mount requests
+	// currently using the volume on this machine.
+	mounts map[string]map[string]struct{}
 }
 
 func newPlugin(provider *gophercloud.ProviderClient, endpointOpts gophercloud.EndpointOpts, config *tConfig) (*plugin, error) {
@@ -69,6 +73,7 @@ func newPlugin(provider *gophercloud.ProviderClient, endpointOpts gophercloud.En
 		computeClient: computeClient,
 		config:        config,
 		mutex:         &sync.Mutex{},
+		mounts:        map[string]map[string]struct{}{},
 	}, nil
 }
 
@@ -83,7 +88,8 @@ func (d plugin) Create(r *volume.CreateRequest) error {
 	logger.Infof("Creating volume '%s' ...", r.Name)
 	logger.Debugf("Create: %+v", r)
 
-	ctx := context.TODO()
+	ctx, cancel := context.WithTimeout(context.Background(), operationTimeout)
+	defer cancel()
 
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
@@ -134,7 +140,7 @@ func (d plugin) Create(r *volume.CreateRequest) error {
 	//
 	// Waiting for device appearance
 
-	dev, err := findDeviceWithTimeout(vol.ID)
+	dev, err := findDeviceWithTimeout(ctx, vol.ID)
 
 	if err != nil {
 		logger.WithError(err).Error("Block device not found")
@@ -213,10 +219,19 @@ func (d plugin) Mount(r *volume.MountRequest) (*volume.MountResponse, error) {
 	logger.Infof("Mounting volume '%s' ...", r.Name)
 	logger.Debugf("Mount: %+v", r)
 
-	ctx := context.TODO()
+	// Started before taking the lock: Docker's timeout includes the wait for it.
+	ctx, cancel := context.WithTimeout(context.Background(), operationTimeout)
+	defer cancel()
 
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
+
+	// Docker has given up on a request that waited this long and has already
+	// sent a retry. Acting on it now could detach the disk the retry mounted.
+	if ctx.Err() != nil {
+		logger.Warn("Mount request expired while waiting for other volume operations, skipping it")
+		return nil, fmt.Errorf("mount of %s expired while waiting for other volume operations", r.Name)
+	}
 
 	vol, err := d.getByName(r.Name)
 	if err != nil {
@@ -226,58 +241,88 @@ func (d plugin) Mount(r *volume.MountRequest) (*volume.MountResponse, error) {
 
 	logger = logger.WithField("id", vol.ID)
 
-	if vol.Status == "creating" || vol.Status == "detaching" {
-		logger.Infof("Volume is in '%s' state, wait for 'available'...", vol.Status)
-		if vol, err = d.waitOnVolumeState(ctx, vol, "available"); err != nil {
-			logger.Error(err.Error())
-			return nil, err
-		}
-	}
-
-	if vol, err = volumes.Get(ctx, d.blockClient, vol.ID).Extract(); err != nil {
+	if vol, err = d.waitForSettledState(ctx, vol, logger); err != nil {
+		logger.WithError(err).Error("Volume did not leave its transitional state")
 		return nil, err
 	}
 
-	if len(vol.Attachments) > 0 {
-		logger.Debug("Volume already attached, detaching first")
-		if vol, err = d.detachVolume(ctx, vol); err != nil {
-			logger.WithError(err).Error("Error detaching volume")
-			return nil, err
-		}
+	path := filepath.Join(d.config.MountDir, r.Name)
 
-		if vol, err = d.waitOnVolumeState(ctx, vol, "available"); err != nil {
-			logger.WithError(err).Error("Error detaching volume")
-			return nil, err
-		}
+	// Reuse an existing mount if it is backed by this volume's current device,
+	// e.g. a second container on this machine or after a plugin restart.
+	// Anything else mounted there is stale and must go before mounting again,
+	// otherwise mounts stack on top of each other.
+	source, mounted, err := mountSource(path)
+	if err != nil {
+		logger.WithError(err).Error("Error reading mount table")
+		return nil, err
 	}
 
-	if vol.Status != "available" {
-		logger.Debugf("Volume: %+v\n", vol)
-		logger.Errorf("Invalid volume state for mounting: %s", vol.Status)
-		return nil, errors.New("Invalid Volume State")
+	if mounted {
+		if d.isCurrentDevice(vol, source) {
+			logger.WithField("mount", path).Debug("Volume already mounted, reusing mount")
+			d.addMount(r.Name, r.ID)
+			return &volume.MountResponse{Mountpoint: path}, nil
+		}
+
+		// The device behind a stale mount is gone, so there is nothing left to
+		// flush; detach lazily so a process still holding it cannot block us.
+		logger.WithField("mount", path).Warnf("Stale mount of %s found, unmounting", source)
+		if err := unmountAll(path, syscall.MNT_DETACH); err != nil {
+			logger.WithError(err).Error("Error unmounting stale mount")
+			return nil, fmt.Errorf("stale mount at %s could not be unmounted: %w", path, err)
+		}
 	}
 
 	//
-	// Attaching block volume to compute instance
+	// Use the attachment to this machine if there is one, attach otherwise
 
-	opts := volumeattach.CreateOpts{VolumeID: vol.ID}
-	_, err = volumeattach.Create(ctx, d.computeClient, d.config.MachineID, opts).Extract()
+	dev := ""
 
-	if err != nil {
-		logger.WithError(err).Errorf("Error attaching volume: %s", err.Error())
-		return nil, err
+	if d.attachedTo(vol, d.config.MachineID) {
+		// Nova keeps volumes attached across a reboot of this machine. Reusing
+		// the attachment avoids a detach and attach, which can take minutes
+		// when the cloud processes several of them one after another.
+		devCtx, devCancel := context.WithTimeout(ctx, existingDeviceTimeout)
+		dev, err = findDeviceWithTimeout(devCtx, vol.ID)
+		devCancel()
+
+		if err != nil {
+			logger.WithError(err).Warn("Volume is attached to this machine but its block device is missing, attaching it again")
+			dev = ""
+		} else {
+			logger.WithField("dev", dev).Info("Volume already attached to this machine, reusing the attachment")
+		}
 	}
 
-	//
-	// Waiting for device appearance
+	if dev == "" {
+		if len(vol.Attachments) > 0 {
+			logger.Info("Volume is attached, detaching it first")
+			if vol, err = d.detachAndWait(ctx, vol, "", logger); err != nil {
+				logger.WithError(err).Error("Error detaching volume")
+				return nil, err
+			}
+		}
 
-	logger.Debug("Waiting for device to appear...")
+		if vol.Status != "available" {
+			logger.Debugf("Volume: %+v\n", vol)
+			logger.Errorf("Invalid volume state for mounting: %s", vol.Status)
+			return nil, errors.New("Invalid Volume State")
+		}
 
-	dev, err := findDeviceWithTimeout(vol.ID)
+		if err = d.attachVolume(ctx, vol.ID, logger); err != nil {
+			logger.WithError(err).Errorf("Error attaching volume: %s", err.Error())
+			return nil, err
+		}
 
-	if err != nil {
-		logger.WithError(err).Error("Block device not found")
-		return nil, err
+		logger.Debug("Waiting for device to appear...")
+
+		// If the device never shows up, the attachment is left in place: the
+		// next Mount finds it attached here and either uses it or attaches again.
+		if dev, err = findDeviceWithTimeout(ctx, vol.ID); err != nil {
+			logger.WithError(err).Error("Block device not found")
+			return nil, err
+		}
 	}
 
 	logger.WithField("dev", dev).Debug("Found device")
@@ -302,7 +347,6 @@ func (d plugin) Mount(r *volume.MountRequest) (*volume.MountResponse, error) {
 	//
 	// Mount device
 
-	path := filepath.Join(d.config.MountDir, r.Name)
 	if err = os.MkdirAll(path, 0700); err != nil {
 		logger.WithError(err).Error("Error creating mount directory")
 		return nil, err
@@ -314,6 +358,8 @@ func (d plugin) Mount(r *volume.MountRequest) (*volume.MountResponse, error) {
 		log.WithError(err).Errorf("%s", out)
 		return nil, errors.New(string(out))
 	}
+
+	d.addMount(r.Name, r.ID)
 
 	resp := volume.MountResponse{
 		Mountpoint: path,
@@ -353,7 +399,7 @@ func (d plugin) Remove(r *volume.RemoveRequest) error {
 
 	if len(vol.Attachments) > 0 {
 		logger.Debug("Volume still attached, detaching first")
-		if vol, err = d.detachVolume(ctx, vol); err != nil {
+		if vol, err = d.detachVolume(ctx, vol, ""); err != nil {
 			logger.WithError(err).Error("Error detaching volume")
 			return err
 		}
@@ -377,32 +423,50 @@ func (d plugin) Unmount(r *volume.UnmountRequest) error {
 	logger.Infof("Unmounting volume '%s' ...", r.Name)
 	logger.Debugf("Unmount: %+v", r)
 
-	ctx := context.TODO()
-
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
 
+	// Started after taking the lock: the container is gone either way, so the
+	// detach must not be cut short by time spent waiting for other requests.
+	ctx, cancel := context.WithTimeout(context.Background(), unmountTimeout)
+	defer cancel()
+
 	path := filepath.Join(d.config.MountDir, r.Name)
-	exists, err := isDirectoryPresent(path)
-	if err != nil {
-		logger.WithError(err).Errorf("Error checking directory stat: %s", path)
+
+	if ids, ok := d.mounts[r.Name]; ok {
+		delete(ids, r.ID)
+		if len(ids) > 0 {
+			logger.Debugf("Volume still used by %d other mount(s), keeping it mounted", len(ids))
+			return nil
+		}
+		delete(d.mounts, r.Name)
 	}
 
-	if exists {
-		err = syscall.Unmount(path, 0)
-		if err != nil {
-			logger.WithError(err).Errorf("Error unmount %s", path)
-		}
+	// Never detach a volume that is still mounted: the filesystem would be
+	// left behind without its device.
+	if err := unmountAll(path, 0); err != nil {
+		logger.WithError(err).Errorf("Error unmount %s, not detaching volume", path)
+		return err
 	}
 
 	vol, err := d.getByName(r.Name)
 	if err != nil {
 		logger.WithError(err).Error("Error retriving volume")
-	} else {
-		_, err = d.detachVolume(ctx, vol)
-		if err != nil {
-			logger.WithError(err).Error("Error detaching volume")
-		}
+		return nil
+	}
+
+	// Only detach from this machine. If another machine has taken over the
+	// volume meanwhile, it must keep it.
+	if !d.attachedTo(vol, d.config.MachineID) {
+		logger.Debug("Volume is not attached to this machine, nothing to detach")
+		return nil
+	}
+
+	// Wait for the detach while holding the lock. Otherwise a Mount right
+	// after this one still sees the volume attached here, reuses the
+	// attachment, and loses the disk once the detach goes through.
+	if _, err := d.detachAndWait(ctx, vol, d.config.MachineID, logger); err != nil {
+		logger.WithError(err).Error("Error detaching volume")
 	}
 
 	return nil
@@ -431,15 +495,25 @@ func (d plugin) getByName(name string) (*volumes.Volume, error) {
 		return true, nil
 	})
 
-	if len(volume.ID) == 0 {
+	if err != nil {
+		return nil, err
+	}
+
+	if volume == nil {
 		return nil, errors.New("Not Found")
 	}
 
-	return volume, err
+	return volume, nil
 }
 
-func (d plugin) detachVolume(ctx context.Context, vol *volumes.Volume) (*volumes.Volume, error) {
+// detachVolume detaches the volume from serverID, or from every server if
+// serverID is empty.
+func (d plugin) detachVolume(ctx context.Context, vol *volumes.Volume, serverID string) (*volumes.Volume, error) {
 	for _, att := range vol.Attachments {
+		if serverID != "" && !strings.EqualFold(att.ServerID, serverID) {
+			continue
+		}
+
 		err := volumeattach.Delete(ctx, d.computeClient, att.ServerID, att.ID).ExtractErr()
 		if err != nil {
 			return nil, err
@@ -449,25 +523,144 @@ func (d plugin) detachVolume(ctx context.Context, vol *volumes.Volume) (*volumes
 	return vol, nil
 }
 
-func (d plugin) waitOnVolumeState(ctx context.Context, vol *volumes.Volume, status string) (*volumes.Volume, error) {
-	if vol.Status == status {
-		return vol, nil
+// transitionalStates are volume states that change on their own, e.g. while
+// another machine is still detaching the volume.
+var transitionalStates = []string{"creating", "attaching", "reserved", "detaching"}
+
+// waitForSettledState waits until the volume has left any transitional state.
+func (d plugin) waitForSettledState(ctx context.Context, vol *volumes.Volume, logger *log.Entry) (*volumes.Volume, error) {
+	if slices.Contains(transitionalStates, vol.Status) {
+		logger.Infof("Volume is in '%s' state, waiting for it to settle...", vol.Status)
 	}
 
-	for i := 1; i <= 10; i++ {
-		time.Sleep(500 * time.Millisecond)
+	for slices.Contains(transitionalStates, vol.Status) {
+		if err := sleep(ctx); err != nil {
+			return nil, fmt.Errorf("volume still '%s' after %s", vol.Status, operationTimeout)
+		}
 
-		vol, err := volumes.Get(ctx, d.blockClient, vol.ID).Extract()
+		current, err := volumes.Get(ctx, d.blockClient, vol.ID).Extract()
 		if err != nil {
 			return nil, err
 		}
+		vol = current
+	}
 
-		if vol.Status == status {
-			return vol, nil
+	return vol, nil
+}
+
+// detachAndWait detaches the volume from serverID (from every server if
+// serverID is empty) and waits until Cinder reports it available and Nova no
+// longer lists the attachment. Cinder marks the volume available before Nova
+// has removed its attachment, and an attach in that window fails with
+// "already attached".
+func (d plugin) detachAndWait(ctx context.Context, vol *volumes.Volume, serverID string, logger *log.Entry) (*volumes.Volume, error) {
+	var servers []string
+	for _, att := range vol.Attachments {
+		if serverID == "" || strings.EqualFold(att.ServerID, serverID) {
+			servers = append(servers, att.ServerID)
 		}
 	}
 
-	log.Debugf("Volume status did not change to %s: %+v", status, vol)
+	// A detach that is already running makes this fail; wait for it anyway.
+	_, detachErr := d.detachVolume(ctx, vol, serverID)
+	if detachErr != nil {
+		logger.WithError(detachErr).Warn("Detach request failed, waiting in case a detach is already in progress")
+	}
 
-	return nil, fmt.Errorf("Volume status changed to %s", status)
+	status := vol.Status
+	for {
+		current, err := volumes.Get(ctx, d.blockClient, vol.ID).Extract()
+		if err == nil {
+			status = current.Status
+			if status == "available" && d.detachedInNova(ctx, vol.ID, servers) {
+				return current, nil
+			}
+		}
+
+		if err := sleep(ctx); err != nil {
+			if detachErr != nil {
+				return nil, fmt.Errorf("volume not detached in time (status '%s'), detach request failed: %w", status, detachErr)
+			}
+			return nil, fmt.Errorf("volume not detached in time (status '%s')", status)
+		}
+	}
+}
+
+// detachedInNova reports whether none of the servers has an attachment of the volume anymore.
+func (d plugin) detachedInNova(ctx context.Context, volID string, servers []string) bool {
+	for _, server := range servers {
+		_, err := volumeattach.Get(ctx, d.computeClient, server, volID).Extract()
+		if !gophercloud.ResponseCodeIs(err, http.StatusNotFound) {
+			return false
+		}
+	}
+
+	return true
+}
+
+// attachVolume attaches the volume to this machine. Nova can still report a
+// just detached volume as attached for a moment, so that error is retried
+// until ctx is done.
+func (d plugin) attachVolume(ctx context.Context, volID string, logger *log.Entry) error {
+	opts := volumeattach.CreateOpts{VolumeID: volID}
+
+	for {
+		_, err := volumeattach.Create(ctx, d.computeClient, d.config.MachineID, opts).Extract()
+		if err == nil || !isAlreadyAttached(err) {
+			return err
+		}
+
+		logger.WithError(err).Debug("Nova still reports the volume as attached, retrying")
+
+		if sleep(ctx) != nil {
+			return err
+		}
+	}
+}
+
+func isAlreadyAttached(err error) bool {
+	return gophercloud.ResponseCodeIs(err, http.StatusBadRequest) && strings.Contains(err.Error(), "already attached")
+}
+
+// attachedTo reports whether the volume has an attachment to serverID.
+func (d plugin) attachedTo(vol *volumes.Volume, serverID string) bool {
+	for _, att := range vol.Attachments {
+		if strings.EqualFold(att.ServerID, serverID) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// isCurrentDevice reports whether source (a mount source from mountinfo) is
+// the device of vol as currently attached to this machine.
+func (d plugin) isCurrentDevice(vol *volumes.Volume, source string) bool {
+	if !d.attachedTo(vol, d.config.MachineID) {
+		return false
+	}
+
+	dev, err := findDevice(vol.ID)
+	if err != nil || dev == "" {
+		return false
+	}
+
+	devPath, err := filepath.EvalSymlinks(dev)
+	if err != nil {
+		return false
+	}
+
+	sourcePath, err := filepath.EvalSymlinks(source)
+	if err != nil {
+		return false
+	}
+
+	return devPath == sourcePath
+}
+
+func (d plugin) addMount(name, id string) {
+	if d.mounts[name] == nil {
+		d.mounts[name] = map[string]struct{}{}
+	}
+	d.mounts[name][id] = struct{}{}
 }
